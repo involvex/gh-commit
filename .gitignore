@@ -1,4 +1,5 @@
 /gh-commit
 /gh-commit.exe
+/gh-commit-linux-*
 *.log
 .cline/

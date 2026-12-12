@@ -42,13 +42,28 @@ Download the latest release from the [Releases page](https://github.com/involvex
 gh extension install ./gh-commit.exe
 ```
 
+### Termux / Android (InVxTermux)
+
+Termux runs a **Linux** environment, not Android’s Bionic libc. Releases include **`linux-arm64`** (and **`linux-arm`** on older devices). `gh extension install involvex/gh-commit` picks the right asset automatically.
+
+```bash
+# In Termux: install gh, git, then the extension
+pkg install gh git
+export KILO_API_KEY='…'   # or export KILO_API_KEY_FILE="$HOME/.config/kilo/api_key"
+gh extension install involvex/gh-commit
+gh commit
+```
+
+Do **not** use `GOOS=android` builds from other projects on Termux — they will not execute. Prefer `~/repos` for git checkouts (avoid `noexec` on shared storage).
+
 ## Configuration
 
 ### Environment Variables
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `KILO_API_KEY` | Your Kilo AI API key | **Yes** |
+| `KILO_API_KEY` | Your Kilo AI API key | **Yes** (unless `KILO_API_KEY_FILE` is set) |
+| `KILO_API_KEY_FILE` | Path to a file containing the API key (trimmed) | No |
 
 Get your API key from [Kilo AI Dashboard](https://kilo.ai/dashboard/api-keys).
 

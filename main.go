@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -38,8 +40,25 @@ Guidelines:
 - NEVER output generic messages like "update files" or "changed X files"
 - Focus on the logical change or intent, not the files modified
 - If you cannot determine the intent, use "chore: minor changes" instead of listing files`
-	maxTokens   = 1024
-	temperature = 0.3
+	maxTokens         = 1024
+	temperature       = 0.3
+	maxDiffRunes      = 96 * 1024
+	httpClientTimeout = 90 * time.Second
+)
+
+var (
+	httpClient = &http.Client{Timeout: httpClientTimeout}
+
+	reLineCountEnd     = regexp.MustCompile(`(?i)(changed|modified|updated|added|removed)?\s*\d+\s*lines?\s*$`)
+	reFilePathOp       = regexp.MustCompile(`(^|\s)(add|update|remove|delete|modify)\s+(\.?[a-z0-9_\-./]+\.[a-z]{1,4})(\s|$|\n)`)
+	rePathLike         = regexp.MustCompile(`(^|\s)[\.a-z0-9_\-]+/[\.a-z0-9_\-]+`)
+	reAddFile          = regexp.MustCompile(`add\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`)
+	reUpdateFile       = regexp.MustCompile(`update\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`)
+	reRemoveFile       = regexp.MustCompile(`remove\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`)
+	reTrailingPath     = regexp.MustCompile(`(\s+[a-z]:[\\/])?[\\/]?((\.\/|\.\.\/|[a-z0-9_\-]+)[\\/])*([a-z0-9_\-]+\.[a-z]{2,4})\s*$`)
+	reTrailLines       = regexp.MustCompile(`(?i)\s*[-–—]\s*(changed|modified|updated|added|removed)?\s*\d+\s*lines?\s*$`)
+	reConventional     = regexp.MustCompile(`^(feat|fix|docs|style|refactor|test|chore|perf|build|ci)(\([^)]+\))?:\s*.+$`)
+	reConventionalFind = regexp.MustCompile(`(feat|fix|docs|style|refactor|test|chore|perf|build|ci)(\([^)]+\))?:\s*.+`)
 )
 
 type ChatCompletionRequest struct {
@@ -98,11 +117,30 @@ func readLine() (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
+func resolveKiloAPIKey() (string, error) {
+	if key := strings.TrimSpace(os.Getenv("KILO_API_KEY")); key != "" {
+		return key, nil
+	}
+	path := strings.TrimSpace(os.Getenv("KILO_API_KEY_FILE"))
+	if path == "" {
+		return "", fmt.Errorf("set KILO_API_KEY or KILO_API_KEY_FILE")
+	}
+	path = filepath.Clean(path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read KILO_API_KEY_FILE: %w", err)
+	}
+	key := strings.TrimSpace(string(b))
+	if key == "" {
+		return "", fmt.Errorf("KILO_API_KEY_FILE is empty")
+	}
+	return key, nil
+}
+
 func main() {
-	// 1. Verify KILO_API_KEY
-	apiKey := os.Getenv("KILO_API_KEY")
-	if apiKey == "" {
-		fmt.Fprintln(os.Stderr, "Error: KILO_API_KEY environment variable is not set")
+	apiKey, err := resolveKiloAPIKey()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 
@@ -119,6 +157,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error getting staged diff: %v\n", err)
 		os.Exit(1)
 	}
+	diff = truncateForAPI(diff, maxDiffRunes)
 
 	if strings.TrimSpace(diff) == "" {
 		fmt.Println("No staged changes to commit.")
@@ -209,6 +248,14 @@ func getStagedDiff() (diff string, summary string, err error) {
 	return
 }
 
+func truncateForAPI(diff string, maxRunes int) string {
+	if maxRunes <= 0 || len(diff) <= maxRunes {
+		return diff
+	}
+	truncated := diff[:maxRunes]
+	return truncated + "\n\n[diff truncated for API — staged content unchanged in git]\n"
+}
+
 func generateCommitMessage(apiKey, diffSummary, diff string) (string, error) {
 	// First, try to get a message from the Kilo API
 	// Send summary first, then full diff for context
@@ -235,8 +282,7 @@ func generateCommitMessage(apiKey, diffSummary, diff string) (string, error) {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 		req.Header.Set("Content-Type", "application/json")
 
-		client := &http.Client{}
-		resp, err := client.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return "", "", fmt.Errorf("send request: %w", err)
 		}
@@ -301,8 +347,7 @@ func generateCommitMessage(apiKey, diffSummary, diff string) (string, error) {
 		}
 
 		// Check for line count patterns
-		lineCountPattern := regexp.MustCompile(`(?i)(changed|modified|updated|added|removed)?\s*\d+\s*lines?\s*$`)
-		if lineCountPattern.MatchString(strings.ToLower(msg)) {
+		if reLineCountEnd.MatchString(strings.ToLower(msg)) {
 			if attempt == 0 {
 				messages = append(messages, Message{
 					Role:    "user",
@@ -381,21 +426,15 @@ func isMessageTooGeneric(msg string) bool {
 	lower := strings.ToLower(strings.TrimSpace(msg))
 
 	// Check for line count patterns like "changed 20 lines" or "modified 5 lines"
-	lineCountPattern := regexp.MustCompile(`(?i)(changed|modified|updated|added|removed)?\s*\d+\s*lines?\s*$`)
-	if lineCountPattern.MatchString(lower) {
+	if reLineCountEnd.MatchString(lower) {
 		return true
 	}
 
-	// Check for file path patterns at end or throughout description
-	// Detects patterns like "add .kilo/plans/file.md" or "update README.md"
-	filePathPattern := regexp.MustCompile(`(^|\s)(add|update|remove|delete|modify)\s+(\.?[a-z0-9_\-./]+\.[a-z]{1,4})(\s|$|\n)`)
-	if filePathPattern.MatchString(lower) {
+	if reFilePathOp.MatchString(lower) {
 		return true
 	}
 
-	// Check for directory-style path patterns (contains slashes and looks like a file path)
-	// Matches things like ".kilo/plans/..." or "src/main.go"
-	if matches := regexp.MustCompile(`(^|\s)[\.a-z0-9_\-]+/[\.a-z0-9_\-]+`).FindAllString(lower, -1); len(matches) > 0 {
+	if matches := rePathLike.FindAllString(lower, -1); len(matches) > 0 {
 		// Count how many matched patterns look like file paths
 		pathLikeCount := 0
 		for _, m := range matches {
@@ -415,13 +454,13 @@ func isMessageTooGeneric(msg string) bool {
 
 	// Check for simple file operations without meaningful description
 	// e.g., "chore: add file", "feat: update main.go"
-	if strings.Contains(lower, "add ") && regexp.MustCompile(`add\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`).MatchString(lower) {
+	if strings.Contains(lower, "add ") && reAddFile.MatchString(lower) {
 		return true
 	}
-	if strings.Contains(lower, "update ") && regexp.MustCompile(`update\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`).MatchString(lower) {
+	if strings.Contains(lower, "update ") && reUpdateFile.MatchString(lower) {
 		return true
 	}
-	if strings.Contains(lower, "remove ") && regexp.MustCompile(`remove\s+[a-z0-9_\-./]+\.[a-z]{2,4}\s*$`).MatchString(lower) {
+	if strings.Contains(lower, "remove ") && reRemoveFile.MatchString(lower) {
 		return true
 	}
 
@@ -449,15 +488,12 @@ func cleanCommitMessage(msg string) string {
 
 	// Remove trailing file paths from description
 	// Match file paths with extensions that appear at the end
-	pathPattern := regexp.MustCompile(`(\s+[a-z]:[\\/])?[\\/]?((\.\/|\.\.\/|[a-z0-9_\-]+)[\\/])*([a-z0-9_\-]+\.[a-z]{2,4})\s*$`)
-	if pathPattern.MatchString(msg) {
-		msg = strings.TrimSpace(pathPattern.ReplaceAllString(msg, ""))
+	if reTrailingPath.MatchString(msg) {
+		msg = strings.TrimSpace(reTrailingPath.ReplaceAllString(msg, ""))
 	}
 
-	// Remove trailing line count patterns
-	lineCountPattern := regexp.MustCompile(`(?i)\s*[-–—]\s*(changed|modified|updated|added|removed)?\s*\d+\s*lines?\s*$`)
-	if lineCountPattern.MatchString(msg) {
-		msg = strings.TrimSpace(lineCountPattern.ReplaceAllString(msg, ""))
+	if reTrailLines.MatchString(msg) {
+		msg = strings.TrimSpace(reTrailLines.ReplaceAllString(msg, ""))
 	}
 
 	// Keep under 72 characters
@@ -469,13 +505,7 @@ func cleanCommitMessage(msg string) string {
 
 // isValidConventionalCommit checks if the message matches conventional commit format exactly
 func isValidConventionalCommit(msg string) bool {
-	// Pattern: type(scope)?: description (non-empty description required)
-	validTypes := `feat|fix|docs|style|refactor|test|chore|perf|build|ci`
-	// Allow any non-empty characters in scope (if present) and any non-newline chars in description
-	pattern := `^(` + validTypes + `)(\([^)]+\))?:\s*.+$`
-
-	re := regexp.MustCompile(pattern)
-	return re.MatchString(strings.ToLower(msg))
+	return reConventional.MatchString(strings.ToLower(msg))
 }
 
 // extractConventionalCommit searches for a conventional commit pattern within text
@@ -490,11 +520,7 @@ func extractConventionalCommit(text string) string {
 		}
 	}
 
-	// If no full line matches, try to extract using regex from the whole text
-	validTypes := `feat|fix|docs|style|refactor|test|chore|perf|build|ci`
-	pattern := `(` + validTypes + `)(\([^)]+\))?:\s*.+`
-	re := regexp.MustCompile(pattern)
-	if match := re.FindString(strings.ToLower(text)); match != "" {
+	if match := reConventionalFind.FindString(strings.ToLower(text)); match != "" {
 		// Clean up and return
 		return cleanCommitMessage(match)
 	}
@@ -506,7 +532,7 @@ func promptCommitConfirmation(message string) string {
 	fmt.Printf("\nGenerated commit message:\n  %s\n\n", message)
 
 	for {
-		fmt.Print("Accept this message? (y/n/edit): ")
+		fmt.Print("Accept this message? (y/n/e): ")
 		input, err := readChar()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Error reading input:", err)
